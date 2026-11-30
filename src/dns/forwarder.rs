@@ -14,13 +14,12 @@
 
 use crate::dns::resolver::{Answer, Resolver};
 use crate::proxy::SocketFactory;
-use hickory_proto::runtime::RuntimeProvider;
-use hickory_proto::runtime::iocompat::AsyncIoTokioAsStd;
-use hickory_resolver::ResolveError;
+use hickory_net::NetError;
+use hickory_net::runtime::RuntimeProvider;
+use hickory_net::runtime::iocompat::AsyncIoTokioAsStd;
 use hickory_resolver::config::{ResolverConfig, ResolverOpts};
-use hickory_resolver::name_server::GenericConnector;
-use hickory_server::authority::LookupError;
 use hickory_server::server::Request;
+use hickory_server::zone_handler::LookupError;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -30,7 +29,7 @@ use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
 
 /// A forwarding [Resolver] that delegates requests to an upstream [TokioAsyncResolver].
-pub struct Forwarder(hickory_resolver::Resolver<GenericConnector<RuntimeProviderAdaptor>>);
+pub struct Forwarder(hickory_resolver::Resolver<RuntimeProviderAdaptor>);
 
 impl Forwarder {
     /// Creates a new [Forwarder] from the provided resolver configuration.
@@ -38,26 +37,26 @@ impl Forwarder {
         cfg: ResolverConfig,
         socket_factory: Arc<dyn SocketFactory + Send + Sync>,
         opts: ResolverOpts,
-    ) -> Result<Self, ResolveError> {
-        let provider = GenericConnector::new(RuntimeProviderAdaptor {
+    ) -> Result<Self, NetError> {
+        let provider = RuntimeProviderAdaptor {
             socket_factory,
             handle: Default::default(),
-        });
+        };
         let mut resolver = hickory_resolver::Resolver::builder_with_config(cfg, provider);
         *resolver.options_mut() = opts;
-        Ok(Self(resolver.build()))
+        Ok(Self(resolver.build()?))
     }
 }
 
 #[derive(Clone)]
 struct RuntimeProviderAdaptor {
     socket_factory: Arc<dyn SocketFactory + Send + Sync>,
-    handle: hickory_proto::runtime::TokioHandle,
+    handle: hickory_net::runtime::TokioHandle,
 }
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 impl RuntimeProvider for RuntimeProviderAdaptor {
-    type Handle = hickory_proto::runtime::TokioHandle;
-    type Timer = hickory_proto::runtime::TokioTime;
+    type Handle = hickory_net::runtime::TokioHandle;
+    type Timer = hickory_net::runtime::TokioTime;
     type Udp = UdpSocket;
     type Tcp = AsyncIoTokioAsStd<TcpStream>;
 
@@ -123,15 +122,24 @@ impl Resolver for Forwarder {
 #[cfg(test)]
 #[cfg(any(unix, target_os = "windows"))]
 mod tests {
+    use super::Forwarder;
     use crate::dns::resolver::Resolver;
-    use crate::test_helpers::dns::{a_request, ip, n, run_dns, socket_addr};
+    use crate::proxy::DefaultSocketFactory;
+    use crate::test_helpers::dns::{a, a_request, ip, n, run_dns, socket_addr};
     use crate::test_helpers::helpers::initialize_telemetry;
-    use hickory_proto::ProtoErrorKind;
-    use hickory_proto::op::ResponseCode;
-    use hickory_proto::rr::RecordType;
-    use hickory_proto::xfer::Protocol;
-    use hickory_resolver::ResolveErrorKind;
+    use hickory_net::xfer::Protocol;
+    use hickory_net::{DnsError, NetError, NoRecords};
+    use hickory_proto::op::{Message, ResponseCode};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{RData, RecordType};
+    use hickory_resolver::config::{
+        ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts, ServerOrderingStrategy,
+    };
+    use hickory_server::zone_handler::LookupError;
     use std::collections::HashMap;
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use tokio::net::UdpSocket;
 
     #[tokio::test]
     async fn found() {
@@ -154,7 +162,7 @@ mod tests {
         assert!(!answer.is_authoritative());
 
         let record = answer.record_iter().next().unwrap();
-        assert_eq!(n("test.example.com."), *record.name());
+        assert_eq!(n("test.example.com."), record.name);
         assert_eq!(RecordType::A, record.record_type());
     }
 
@@ -171,22 +179,63 @@ mod tests {
             Protocol::Udp,
         );
 
-        // Expect a ResolveError.
-        let err = f
-            .lookup(&req)
-            .await
-            .expect_err("expected error")
-            .into_resolve_error()
-            .expect("expected resolve error");
-
-        // Expect NoRecordsFound with a NXDomain response code.
-        if let ResolveErrorKind::Proto(proto) = err.kind() {
-            if let ProtoErrorKind::NoRecordsFound { response_code, .. } = proto.kind() {
-                // Respond with the error code.
-                assert_eq!(&ResponseCode::NXDomain, response_code);
+        match f.lookup(&req).await.expect_err("expected error") {
+            LookupError::NetError(NetError::Dns(DnsError::NoRecordsFound(NoRecords {
+                response_code,
+                ..
+            }))) => {
+                assert_eq!(ResponseCode::NXDomain, response_code);
                 return;
             }
+            err => panic!("unexpected error kind {err:?}"),
         }
-        panic!("unexpected error kind {}", err.kind())
+    }
+
+    // A bare NXDOMAIN (no SOA/NS) from the first nameserver must not prevent fallback to the next one.
+    #[tokio::test]
+    async fn bare_nxdomain_falls_back_to_next_nameserver() {
+        initialize_telemetry();
+
+        // Fake upstreams: the first replies with a bare NXDOMAIN, the second with 10.0.0.1.
+        let mut name_servers = vec![];
+        for answer in [None, Some(Ipv4Addr::new(10, 0, 0, 1))] {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut conn = ConnectionConfig::udp();
+            conn.port = socket.local_addr().unwrap().port();
+            let mut ns = NameServerConfig::new(ip("127.0.0.1"), true, vec![conn]);
+            ns.trust_negative_responses = false;
+            name_servers.push(ns);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok((len, src)) = socket.recv_from(&mut buf).await {
+                    let req = Message::from_vec(&buf[..len]).unwrap();
+                    let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+                    resp.add_queries(req.queries.clone());
+                    match answer {
+                        None => resp.metadata.response_code = ResponseCode::NXDomain,
+                        Some(addr) => {
+                            resp.add_answer(a(req.queries[0].name().clone(), addr));
+                        }
+                    }
+                    socket.send_to(&resp.to_vec().unwrap(), src).await.unwrap();
+                }
+            });
+        }
+
+        // Query the nameservers one at a time, in order.
+        let mut opts = ResolverOpts::default();
+        opts.num_concurrent_reqs = 1;
+        opts.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
+        let cfg = ResolverConfig::from_parts(None, vec![], name_servers);
+        let f = Forwarder::new(cfg, Arc::new(DefaultSocketFactory::default()), opts).unwrap();
+
+        let req = a_request(
+            n("test.example.com"),
+            socket_addr("1.1.1.1:80"),
+            Protocol::Udp,
+        );
+        let answer = f.lookup(&req).await.unwrap();
+        let record = answer.record_iter().next().unwrap();
+        assert_eq!(RData::A(A(Ipv4Addr::new(10, 0, 0, 1))), record.data);
     }
 }
