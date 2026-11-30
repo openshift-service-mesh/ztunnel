@@ -850,7 +850,11 @@ impl SystemForwarder {
         socket_factory: Arc<dyn SocketFactory + Send + Sync>,
     ) -> Result<Self, Error> {
         // Get the resolver config from `ztunnel's` /etc/resolv.conf.
-        let (cfg, opts) = read_system_conf().map_err(|e| Error::Generic(Box::new(e)))?;
+        let (mut cfg, opts) = read_system_conf().map_err(|e| Error::Generic(Box::new(e)))?;
+        // Hickory 0.26 defaults to trusting NXDOMAIN; keep 0.25 behavior and fall back to other nameservers.
+        for nameserver in &mut cfg.name_servers {
+            nameserver.trust_negative_responses = false;
+        }
 
         // Extract the parts.
         let domain = cfg.domain().cloned();

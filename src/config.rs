@@ -584,7 +584,11 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
 
     use hickory_resolver::system_conf::read_system_conf;
     use tracing::warn;
-    let (dns_resolver_cfg, mut dns_resolver_opts) = read_system_conf().unwrap();
+    let (mut dns_resolver_cfg, mut dns_resolver_opts) = read_system_conf().unwrap();
+    // Hickory 0.26 defaults to trusting NXDOMAIN; keep 0.25 behavior and fall back to other nameservers.
+    for nameserver in &mut dns_resolver_cfg.name_servers {
+        nameserver.trust_negative_responses = false;
+    }
     // Increase some defaults. Note these are NOT coming from /etc/resolv.conf (only some fields do, we don't override those),
     // but rather hickory's hardcoded defaults
     dns_resolver_opts.cache_size = 4096;
